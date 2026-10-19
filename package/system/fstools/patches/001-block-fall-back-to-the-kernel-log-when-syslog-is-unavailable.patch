@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marco Martins <marcomartins86@gmail.com>
+Date: Tue, 22 Dec 2026 18:47:46 +0000
+Subject: [PATCH] block: fall back to the kernel log when syslog is unavailable
+
+The fstab init script runs block before the log service starts. At
+that point block sends its mount errors and file system check results
+to syslog, where they are lost.
+
+Log to the kernel log when /dev/log accepts no connection. This also
+covers a socket left behind by a stopped log service. The log service
+reads the kernel log when it starts, which makes the messages
+available to logread too. Preinit and a run from a terminal keep the
+libubox defaults.
+
+Assisted-by: Claude:claude-opus-5-5
+Assisted-by: Codex:gpt-6.3-astra
+Signed-off-by: Marco Martins <marcomartins86@gmail.com>
+---
+ block.c | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+--- a/block.c
++++ b/block.c
+@@ -40,6 +40,7 @@
+ #include <libubox/blobmsg_json.h>
+ #include <libubox/list.h>
+ #include <libubox/ulog.h>
++#include <libubox/usock.h>
+ #include <libubox/utils.h>
+ #include <libubox/vlist.h>
+ #include <libubus.h>
+@@ -1936,13 +1937,30 @@ static int main_swapoff(int argc, char *
+ 	return 0;
+ }
+ 
++/* syslog drops messages while the log service is not running, as at boot */
++static int log_channels(void)
++{
++	const char *preinit = getenv("PREINIT");
++	int fd;
++
++	if ((preinit && !strcmp(preinit, "1")) || isatty(STDOUT_FILENO))
++		return -1;
++
++	fd = usock(USOCK_UNIX | USOCK_UDP, "/dev/log", NULL);
++	if (fd < 0)
++		return ULOG_KMSG;
++
++	close(fd);
++	return -1;
++}
++
+ int main(int argc, char **argv)
+ {
+ 	char *base = basename(*argv);
+ 
+ 	umask(0);
+ 
+-	ulog_open(-1, -1, "block");
++	ulog_open(log_channels(), -1, "block");
+ 	ulog_threshold(LOG_NOTICE);
+ 
+ 	if (!strcmp(base, "swapon"))
