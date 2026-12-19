@@ -7,10 +7,8 @@
  * key, the LEDs of an adapter, the Ethernet socket on the chip, a restart.
  */
 
-#include <arpa/inet.h>
 #include <errno.h>
-#include <net/ethernet.h>
-#include <net/if.h>
+#include <netinet/ether.h>
 #include <netpacket/packet.h>
 #include <poll.h>
 #include <signal.h>
@@ -19,18 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
-#include <linux/filter.h>
-
-#define ETH_P_BCMPLC		0x8912
-
-#define FRAME_MAX		1514
-#define FRAME_MIN		60
+#include "common.h"
 
 /* version, type (le16), two zero bytes, OUI, request number, payload */
 #define MME_HDR_LEN		23
@@ -101,16 +92,7 @@ static uint8_t req_num;
 static volatile sig_atomic_t pair_stop;
 static bool quiet;
 
-static int64_t now_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-
-	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-static int sock_open(void)
+static int sock_setup(void)
 {
 	struct sock_filter insns[] = {
 		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
@@ -122,43 +104,15 @@ static int sock_open(void)
 		.len = sizeof(insns) / sizeof(insns[0]),
 		.filter = insns,
 	};
-	struct sockaddr_ll sll = {
-		.sll_family = AF_PACKET,
-		.sll_protocol = htons(ETH_P_ALL),
-	};
-	struct ifreq ifr = {};
 
-	sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-	if (sock < 0) {
-		perror("socket");
-		return -1;
-	}
-
-	strncpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name) - 1);
-
-	if (ioctl(sock, SIOCGIFINDEX, &ifr)) {
+	if (if_lookup(ifname, &ifindex, if_mac)) {
 		fprintf(stderr, "interface %s not found\n", ifname);
 		return -1;
 	}
 
-	ifindex = ifr.ifr_ifindex;
-
-	if (ioctl(sock, SIOCGIFHWADDR, &ifr)) {
-		perror("SIOCGIFHWADDR");
-		return -1;
-	}
-
-	memcpy(if_mac, ifr.ifr_hwaddr.sa_data, ETH_ALEN);
-
-	if (setsockopt(sock, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog))) {
-		perror("SO_ATTACH_FILTER");
-		return -1;
-	}
-
-	sll.sll_ifindex = ifindex;
-
-	if (bind(sock, (struct sockaddr *)&sll, sizeof(sll))) {
-		perror("bind");
+	sock = sock_open(ifindex, &prog);
+	if (sock < 0) {
+		fprintf(stderr, "cannot open a socket on %s: %s\n", ifname, strerror(errno));
 		return -1;
 	}
 
@@ -401,7 +355,7 @@ static int identify(const uint8_t *mac, char *str, size_t len)
 
 static void print_mac(const uint8_t *mac)
 {
-	printf("%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	fputs(ether_ntoa((const struct ether_addr *)mac), stdout);
 }
 
 /* answer: size of an element, number of elements (le16), elements */
@@ -737,31 +691,6 @@ static int cmd_led(const uint8_t *mac, const char *state)
 	return chip_restart(mac);
 }
 
-static int mac_parse(const char *str, uint8_t *mac)
-{
-	unsigned int b[ETH_ALEN];
-	int i;
-
-	if (sscanf(str, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != ETH_ALEN)
-		return -1;
-
-	for (i = 0; i < ETH_ALEN; i++)
-		mac[i] = b[i];
-
-	return 0;
-}
-
-static void mac_add(uint8_t *mac, unsigned int val)
-{
-	int i;
-
-	for (i = ETH_ALEN - 1; i >= 0 && val; i--) {
-		val += mac[i];
-		mac[i] = val;
-		val >>= 8;
-	}
-}
-
 static int usage(const char *prog)
 {
 	fprintf(stderr,
@@ -822,7 +751,7 @@ int main(int argc, char **argv)
 	if (argc - optind > args || (!strcmp(cmd, "name") && argc - optind != 1))
 		return usage(argv[0]);
 
-	if (sock_open())
+	if (sock_setup())
 		return 1;
 
 	if (!soc_mac_set) {

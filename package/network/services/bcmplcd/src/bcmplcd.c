@@ -10,32 +10,23 @@
  * up the wired network.
  */
 
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <net/ethernet.h>
-#include <net/if.h>
+#include <netinet/ether.h>
 #include <netpacket/packet.h>
-#include <poll.h>
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <syslog.h>
-#include <time.h>
 #include <unistd.h>
 
-#include <linux/filter.h>
+#include <libubox/uloop.h>
+#include <libubox/ulog.h>
 
-#define ETH_P_BCMPLC		0x8912
-
-#define FRAME_MAX		1514
-#define FRAME_MIN		60
+#include "common.h"
 
 /* partition wrapper used by TP-Link: be32 length, be32 zero */
 #define TPLINK_PTN_HDR_LEN	8
@@ -123,13 +114,15 @@ static const char *param_default_src;
 static const char *param_file;
 static int verbose;
 
-static int sock = -1;
+static struct uloop_fd sock;
 static int ifindex;
 static uint8_t if_mac[ETH_ALEN];
 static uint8_t soc_mac[ETH_ALEN];
 static bool soc_mac_set;
 
 static struct blob param;
+/* param holds changes that param_file does not have yet */
+static bool param_unsaved;
 
 static struct {
 	int state;
@@ -138,7 +131,7 @@ static struct {
 	size_t chunk;
 	int retries;
 	struct blob image;
-	int64_t deadline;
+	struct uloop_timeout timeout;
 	int64_t last_demand;
 } boot = { .last_demand = -BOOT_DEMAND_HOLDOFF };
 
@@ -146,31 +139,6 @@ static struct {
 	int state;
 	uint16_t handle;
 } nvm;
-
-static void msg(int prio, const char *fmt, ...)
-{
-	va_list ap;
-
-	if (prio == LOG_DEBUG && !verbose)
-		return;
-
-	va_start(ap, fmt);
-	vsyslog(prio, fmt, ap);
-	va_end(ap);
-}
-
-#define err(...)	msg(LOG_ERR, __VA_ARGS__)
-#define info(...)	msg(LOG_INFO, __VA_ARGS__)
-#define dbg(...)	msg(LOG_DEBUG, __VA_ARGS__)
-
-static int64_t now_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-
-	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 static uint32_t get_be32(const uint8_t *p)
 {
@@ -312,23 +280,23 @@ static int blob_read(const char *src, struct blob *b)
 
 	if (strchr(src, '/')) {
 		if (file_read(src, b)) {
-			err("cannot read %s: %s", src, strerror(errno));
+			ULOG_ERR("cannot read %s: %s\n", src, strerror(errno));
 			return -1;
 		}
 	} else {
 		if (mtd_find(src, dev, sizeof(dev))) {
-			err("flash partition %s not found", src);
+			ULOG_ERR("flash partition %s not found\n", src);
 			return -1;
 		}
 
 		if (file_read(dev, b)) {
-			err("cannot read %s: %s", dev, strerror(errno));
+			ULOG_ERR("cannot read %s: %s\n", dev, strerror(errno));
 			return -1;
 		}
 
 		len = b->len >= TPLINK_PTN_HDR_LEN ? get_be32(b->data) : 0;
 		if (!len || len > b->len - TPLINK_PTN_HDR_LEN) {
-			err("flash partition %s is empty", src);
+			ULOG_ERR("flash partition %s is empty\n", src);
 			goto error;
 		}
 
@@ -338,7 +306,7 @@ static int blob_read(const char *src, struct blob *b)
 
 	if (b->len < BLOB_HDR_LEN || get_le32(b->data) != BLOB_VERSION ||
 	    get_le32(b->data + 4) != b->len - BLOB_HDR_LEN) {
-		err("%s is not what this chip takes", src);
+		ULOG_ERR("%s is not what this chip takes\n", src);
 		goto error;
 	}
 
@@ -359,6 +327,8 @@ static int param_save(void)
 	if (!param_file)
 		return 0;
 
+	param_unsaved = true;
+
 	snprintf(tmp, sizeof(tmp), "%s.tmp", param_file);
 
 	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -376,10 +346,12 @@ static int param_save(void)
 	if (rename(tmp, param_file))
 		goto error;
 
+	param_unsaved = false;
+
 	return 0;
 
 error:
-	err("cannot write %s: %s", param_file, strerror(errno));
+	ULOG_ERR("cannot write %s: %s\n", param_file, strerror(errno));
 	unlink(tmp);
 
 	return -1;
@@ -393,7 +365,7 @@ static int param_load(void)
 		return -1;
 
 	if (flash.len > IMAGE_PARAM_LEN) {
-		err("%s is too large", param_src);
+		ULOG_ERR("%s is too large\n", param_src);
 		blob_free(&flash);
 		return -1;
 	}
@@ -406,7 +378,7 @@ static int param_load(void)
 			return 0;
 		}
 
-		err("%s does not match %s, starting over", param_file, param_src);
+		ULOG_ERR("%s does not match %s, starting over\n", param_file, param_src);
 		blob_free(&param);
 	}
 
@@ -460,7 +432,7 @@ static int image_build(struct blob *image)
 	len += 4;
 
 	if (len >= IMAGE_MAX) {
-		err("firmware is too large");
+		ULOG_ERR("firmware is too large\n");
 		goto out;
 	}
 
@@ -507,8 +479,8 @@ static int frame_send(uint8_t *frame, size_t len)
 
 	memcpy(sll.sll_addr, frame, ETH_ALEN);
 
-	if (sendto(sock, frame, len, 0, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
-		err("send failed: %s", strerror(errno));
+	if (sendto(sock.fd, frame, len, 0, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+		ULOG_ERR("send failed: %s\n", strerror(errno));
 		return -1;
 	}
 
@@ -551,11 +523,12 @@ static void boot_send(void)
 	}
 
 	frame_send(frame, BOOT_HDR_LEN + len);
-	boot.deadline = now_ms() + BOOT_ACK_TIMEOUT;
+	uloop_timeout_set(&boot.timeout, BOOT_ACK_TIMEOUT);
 }
 
 static void boot_stop(void)
 {
+	uloop_timeout_cancel(&boot.timeout);
 	blob_free(&boot.image);
 	boot.state = BOOT_IDLE;
 }
@@ -576,7 +549,7 @@ static void boot_demand(void)
 	if (!boot.image.data && image_build(&boot.image))
 		return;
 
-	info("chip asks for firmware, sending %zu bytes", boot.image.len);
+	ULOG_INFO("chip asks for firmware, sending %zu bytes\n", boot.image.len);
 
 	/* reading the flash takes longer than the ROM waits to ask again */
 	boot.last_demand = now_ms();
@@ -610,7 +583,7 @@ static void boot_ack(uint8_t seq)
 	boot.retries = 0;
 
 	if (boot.offset >= boot.image.len) {
-		info("firmware sent");
+		ULOG_INFO("firmware sent\n");
 		boot_stop();
 		return;
 	}
@@ -620,14 +593,16 @@ static void boot_ack(uint8_t seq)
 	boot_send();
 }
 
-static void boot_timeout(void)
+static void boot_timeout(struct uloop_timeout *t)
 {
+	(void)t;
+
 	if (boot.state == BOOT_IDLE)
 		return;
 
 	if (boot.retries++ >= BOOT_RETRIES) {
-		err("chip stopped answering at %zu of %zu bytes",
-		    boot.offset, boot.image.len);
+		ULOG_ERR("chip stopped answering at %zu of %zu bytes\n",
+			 boot.offset, boot.image.len);
 		boot_stop();
 		return;
 	}
@@ -635,18 +610,29 @@ static void boot_timeout(void)
 	boot_send();
 }
 
+/* frames to this host or to everyone */
+static bool for_host(const uint8_t *frame)
+{
+	return !memcmp(frame, if_mac, ETH_ALEN) || !memcmp(frame, bcast_addr, ETH_ALEN);
+}
+
 static void boot_recv(const uint8_t *frame, size_t len)
 {
 	if (len < BOOT_HDR_LEN || frame[14] != BOOT_VERSION ||
-	    frame[15] != (BOOT_TYPE & 0xff) || frame[16] != BOOT_TYPE >> 8)
+	    frame[15] != (BOOT_TYPE & 0xff) || frame[16] != BOOT_TYPE >> 8 ||
+	    !for_host(frame))
 		return;
 
 	switch (frame[19]) {
 	case BOOT_OP_DEMAND:
-		boot_demand();
+		/* the ROM asks from its fixed address */
+		if (!memcmp(frame + ETH_ALEN, boot_rom_addr, ETH_ALEN))
+			boot_demand();
 		break;
 	case BOOT_OP_ACK:
-		boot_ack(frame[18]);
+		/* and acknowledges from the one it took over */
+		if (!memcmp(frame + ETH_ALEN, soc_mac, ETH_ALEN))
+			boot_ack(frame[18]);
 		break;
 	}
 }
@@ -693,12 +679,12 @@ static void nvm_read(const uint8_t *req, size_t req_len)
 
 	p = nvm_range(req, req_len, &len);
 	if (!p) {
-		err("chip reads outside of its parameters");
+		ULOG_ERR("chip reads outside of its parameters\n");
 		nvm_send(NVM_READ_FAIL, req, 2);
 		return;
 	}
 
-	dbg("parameters: read %u at %u", len, get_be32(req + 2));
+	ulog(LOG_DEBUG, "parameters: read %u at %u\n", len, get_be32(req + 2));
 
 	memcpy(resp, req, NVM_REQ_LEN);
 	memcpy(resp + NVM_REQ_LEN, p, len);
@@ -712,14 +698,14 @@ static void nvm_write(const uint8_t *req, size_t req_len)
 
 	p = nvm_range(req, req_len, &len);
 	if (!p || req_len < NVM_REQ_LEN + len) {
-		err("chip writes outside of its parameters");
+		ULOG_ERR("chip writes outside of its parameters\n");
 		nvm_send(NVM_WRITE_FAIL, req, 2);
 		return;
 	}
 
-	dbg("parameters: write %u at %u", len, get_be32(req + 2));
+	ulog(LOG_DEBUG, "parameters: write %u at %u\n", len, get_be32(req + 2));
 
-	if (memcmp(p, req + NVM_REQ_LEN, len)) {
+	if (param_unsaved || memcmp(p, req + NVM_REQ_LEN, len)) {
 		memcpy(p, req + NVM_REQ_LEN, len);
 
 		if (param_save()) {
@@ -741,7 +727,7 @@ static void nvm_recv(const uint8_t *frame, size_t len)
 	if (len < NVM_HDR_LEN + 2 || memcmp(frame + 14, nvm_llc + 2, sizeof(nvm_llc) - 2))
 		return;
 
-	if (memcmp(frame, if_mac, ETH_ALEN) && memcmp(frame, bcast_addr, ETH_ALEN))
+	if (!for_host(frame))
 		return;
 
 	if (memcmp(frame + ETH_ALEN, soc_mac, ETH_ALEN))
@@ -753,7 +739,7 @@ static void nvm_recv(const uint8_t *frame, size_t len)
 
 	switch (op) {
 	case NVM_RESET_REQ:
-		info("chip asks for its default parameters");
+		ULOG_INFO("chip asks for its default parameters\n");
 		param_reset();
 		nvm_send(NVM_RESET_CNF, NULL, 0);
 		return;
@@ -784,7 +770,7 @@ static void nvm_recv(const uint8_t *frame, size_t len)
 			nvm.state = NVM_CLOSED;
 			break;
 		default:
-			dbg("parameters: operation %#x while open", op);
+			ulog(LOG_DEBUG, "parameters: operation %#x while open\n", op);
 			return;
 		}
 
@@ -803,47 +789,46 @@ static void nvm_recv(const uint8_t *frame, size_t len)
 			nvm.handle = handle;
 			return;
 		default:
-			dbg("parameters: operation %#x while closed", op);
+			ulog(LOG_DEBUG, "parameters: operation %#x while closed\n", op);
 			return;
 		}
 		break;
 	}
 
-	dbg("parameters: opened");
+	ulog(LOG_DEBUG, "parameters: opened\n");
 	nvm_send(NVM_OPEN_CNF, req, 2);
 	nvm.state = NVM_OPENED;
 	nvm.handle = handle;
 }
 
-static int if_lookup(void)
+static void sock_recv(struct uloop_fd *u, unsigned int events)
 {
-	struct ifreq ifr = {};
-	int fd, ret = -1;
+	uint8_t frame[FRAME_MAX];
+	struct sockaddr_ll sll;
+	socklen_t sll_len = sizeof(sll);
+	ssize_t len;
 
-	fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0)
-		return -1;
+	(void)events;
+	u->error = false;
 
-	strncpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name) - 1);
+	len = recvfrom(u->fd, frame, sizeof(frame), MSG_DONTWAIT,
+		       (struct sockaddr *)&sll, &sll_len);
+	if (len < 0 && errno == ENODEV) {
+		ULOG_ERR("interface %s is gone\n", ifname);
+		exit(1);
+	}
 
-	if (ioctl(fd, SIOCGIFINDEX, &ifr))
-		goto out;
+	/* an interface that goes down is reported here once, wait for it */
+	if (len < ETH_HLEN || sll.sll_pkttype == PACKET_OUTGOING)
+		return;
 
-	ifindex = ifr.ifr_ifindex;
-
-	if (ioctl(fd, SIOCGIFHWADDR, &ifr))
-		goto out;
-
-	memcpy(if_mac, ifr.ifr_hwaddr.sa_data, ETH_ALEN);
-	ret = 0;
-
-out:
-	close(fd);
-
-	return ret;
+	if ((frame[12] << 8 | frame[13]) == ETH_P_BCMPLC)
+		boot_recv(frame, len);
+	else
+		nvm_recv(frame, len);
 }
 
-static int sock_open(void)
+static int sock_setup(void)
 {
 	/* the boot protocol by its type, the storage protocol by its SNAP header */
 	struct sock_filter insns[] = {
@@ -859,78 +844,17 @@ static int sock_open(void)
 		.len = sizeof(insns) / sizeof(insns[0]),
 		.filter = insns,
 	};
-	struct sockaddr_ll sll = {
-		.sll_family = AF_PACKET,
-		.sll_protocol = htons(ETH_P_ALL),
-		.sll_ifindex = ifindex,
-	};
 
-	sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-	if (sock < 0) {
-		err("cannot open a socket: %s", strerror(errno));
+	sock.fd = sock_open(ifindex, &prog);
+	if (sock.fd < 0) {
+		ULOG_ERR("cannot open a socket on %s: %s\n", ifname, strerror(errno));
 		return -1;
 	}
 
-	if (setsockopt(sock, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog))) {
-		err("cannot set the socket filter: %s", strerror(errno));
-		return -1;
-	}
+	sock.cb = sock_recv;
 
-	if (bind(sock, (struct sockaddr *)&sll, sizeof(sll))) {
-		err("cannot bind to %s: %s", ifname, strerror(errno));
-		return -1;
-	}
-
-	return 0;
-}
-
-static void sock_recv(void)
-{
-	uint8_t frame[FRAME_MAX];
-	struct sockaddr_ll sll;
-	socklen_t sll_len = sizeof(sll);
-	ssize_t len;
-
-	len = recvfrom(sock, frame, sizeof(frame), MSG_DONTWAIT,
-		       (struct sockaddr *)&sll, &sll_len);
-	if (len < 0 && errno == ENODEV) {
-		err("interface %s is gone", ifname);
-		exit(1);
-	}
-
-	/* an interface that goes down is reported here once, wait for it */
-	if (len < ETH_HLEN || sll.sll_pkttype == PACKET_OUTGOING)
-		return;
-
-	if ((frame[12] << 8 | frame[13]) == ETH_P_BCMPLC)
-		boot_recv(frame, len);
-	else
-		nvm_recv(frame, len);
-}
-
-static int mac_parse(const char *str, uint8_t *mac)
-{
-	unsigned int b[ETH_ALEN];
-	int i;
-
-	if (sscanf(str, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != ETH_ALEN)
-		return -1;
-
-	for (i = 0; i < ETH_ALEN; i++)
-		mac[i] = b[i];
-
-	return 0;
-}
-
-static void mac_add(uint8_t *mac, unsigned int val)
-{
-	int i;
-
-	for (i = ETH_ALEN - 1; i >= 0 && val; i--) {
-		val += mac[i];
-		mac[i] = val;
-		val >>= 8;
-	}
+	/* without it uloop drops the socket when the interface goes down */
+	return uloop_fd_add(&sock, ULOOP_READ | ULOOP_ERROR_CB);
 }
 
 static int usage(const char *prog)
@@ -958,7 +882,6 @@ static int usage(const char *prog)
 int main(int argc, char **argv)
 {
 	const char *image_file = NULL;
-	struct pollfd pfd;
 	int ch;
 
 	while ((ch = getopt(argc, argv, "i:m:f:l:p:d:s:w:v")) != -1) {
@@ -997,10 +920,11 @@ int main(int argc, char **argv)
 		}
 	}
 
-	openlog("bcmplcd", LOG_PERROR, LOG_DAEMON);
+	ulog_open(ULOG_SYSLOG | ULOG_STDIO, LOG_DAEMON, "bcmplcd");
+	ulog_threshold(verbose ? LOG_DEBUG : LOG_INFO);
 
-	if (if_lookup()) {
-		err("interface %s not found", ifname);
+	if (if_lookup(ifname, &ifindex, if_mac)) {
+		ULOG_ERR("interface %s not found\n", ifname);
 		return 1;
 	}
 
@@ -1021,43 +945,24 @@ int main(int argc, char **argv)
 
 		f = fopen(image_file, "w");
 		if (!f || fwrite(image.data, image.len, 1, f) != 1 || fclose(f)) {
-			err("cannot write %s: %s", image_file, strerror(errno));
+			ULOG_ERR("cannot write %s: %s\n", image_file, strerror(errno));
 			return 1;
 		}
 
 		return 0;
 	}
 
-	if (sock_open())
+	uloop_init();
+	boot.timeout.cb = boot_timeout;
+
+	if (sock_setup())
 		return 1;
 
-	info("serving the chip at %02x:%02x:%02x:%02x:%02x:%02x on %s",
-	     soc_mac[0], soc_mac[1], soc_mac[2], soc_mac[3], soc_mac[4], soc_mac[5], ifname);
+	ULOG_INFO("serving the chip at %s on %s\n",
+		  ether_ntoa((struct ether_addr *)soc_mac), ifname);
 
-	pfd.fd = sock;
-	pfd.events = POLLIN;
-
-	while (1) {
-		int timeout = -1;
-
-		if (boot.state != BOOT_IDLE) {
-			int64_t left = boot.deadline - now_ms();
-
-			timeout = left > 0 ? left : 0;
-		}
-
-		ch = poll(&pfd, 1, timeout);
-		if (ch < 0 && errno != EINTR) {
-			err("poll failed: %s", strerror(errno));
-			return 1;
-		}
-
-		if (ch > 0)
-			sock_recv();
-
-		if (boot.state != BOOT_IDLE && now_ms() >= boot.deadline)
-			boot_timeout();
-	}
+	uloop_run();
+	uloop_done();
 
 	return 0;
 }

@@ -3,9 +3,10 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=bcmplcd
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_LICENSE:=GPL-2.0-or-later
+PKG_LICENSE_FILES:=
 PKG_MAINTAINER:=Marco Martins <marcomartins86@gmail.com>
 
 include $(INCLUDE_DIR)/package.mk
@@ -13,6 +14,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/bcmplcd
   SECTION:=net
   CATEGORY:=Network
+  DEPENDS:=+libubox
   TITLE:=Host daemon and control tool for Broadcom powerline chips
 endef
 
@@ -31,9 +33,11 @@ endef
 
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -Wall -Wextra \
-		-o $(PKG_BUILD_DIR)/bcmplcd $(PKG_BUILD_DIR)/bcmplcd.c $(TARGET_LDFLAGS)
+		-o $(PKG_BUILD_DIR)/bcmplcd $(PKG_BUILD_DIR)/bcmplcd.c \
+		$(PKG_BUILD_DIR)/common.c $(TARGET_LDFLAGS) -lubox
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -Wall -Wextra \
-		-o $(PKG_BUILD_DIR)/bcmplc $(PKG_BUILD_DIR)/bcmplc.c $(TARGET_LDFLAGS)
+		-o $(PKG_BUILD_DIR)/bcmplc $(PKG_BUILD_DIR)/bcmplc.c \
+		$(PKG_BUILD_DIR)/common.c $(TARGET_LDFLAGS)
 endef
 
 define Package/bcmplcd/install
