@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marco Martins <marcomartins86@gmail.com>
+Date: Tue, 22 Dec 2026 16:37:02 +0000
+Subject: [PATCH] logread: write the log kept since boot to a log file too
+
+With -f, logread asks logd only for new messages. The log service
+starts its file writer right after logd at boot, when logd has already
+read most of the kernel's boot messages, and a log file only gets those
+that come later. They are often the lines to look for after an
+unexpected restart, and the next boot clears them from logd.
+
+Have a file writer that follows the log with a pid file, as the log
+service runs it, ask for all that logd has kept, as the one for a
+remote server does: the first instance after a boot gets it, in the
+same read request that then follows the log, so that nothing is lost or
+written twice in between. This also holds for a writer that the log
+service starts later, as it does for a file on a file system mounted
+after boot. A later instance with the same pid file, after a restart of
+the log service or a change of its settings, only writes new messages,
+even if the log file is another one by then. A writer that reads once,
+or asks for a number of lines, is left as it was.
+
+The writer syncs the file after each line, now also for the messages it
+gets from logd's buffer.
+
+Assisted-by: Claude:claude-opus-5-5
+Assisted-by: Codex:gpt-6.3-astra
+Signed-off-by: Marco Martins <marcomartins86@gmail.com>
+---
+ log/logread.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+--- a/log/logread.c
++++ b/log/logread.c
+@@ -424,7 +424,7 @@ static bool logread_wait(int msecs)
+ 	return wait_done;
+ }
+ 
+-static void logread_setup_output(void)
++static void logread_setup_output(int lines)
+ {
+ 	if (sender.fd || sender.cb)
+ 		return;
+@@ -442,6 +442,8 @@ static void logread_setup_output(void)
+ 			fprintf(stderr, "failed to open %s: %m\n", log_file);
+ 			exit(-1);
+ 		}
++		if (log_follow && !lines)
++			log_replay_once(false);
+ 	} else {
+ 		sender.fd = STDOUT_FILENO;
+ 	}
+@@ -546,7 +548,7 @@ int main(int argc, char **argv)
+ 			continue;
+ 		}
+ 		logd_conn_tries = 0;
+-		logread_setup_output();
++		logread_setup_output(lines);
+ 
+ 		/*
+ 		 * Connect before asking logd for the log. log_notify() cannot
