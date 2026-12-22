@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marco Martins <marcomartins86@gmail.com>
+Date: Sun, 27 Dec 2026 17:22:26 +0000
+Subject: [PATCH] logread: ask a new logd for all of its messages
+
+When logread loses the connection to the remote server, it closes the
+stream from logd and asks for the kept log again once it is back,
+skipping what it has sent by the message IDs. It does not notice when
+logd was started again in the meantime: the new logd numbers its
+messages from the start, and logread skips them until their IDs get past
+the last one it has sent.
+
+And when logd goes away while logread reads from it, logread asks the
+new one for new messages only, and misses those that came before that.
+
+Forget the last ID and ask for all messages when the log object has a
+new ID on ubus. A new logd has none that logread has seen: it cannot
+read old kernel messages from /proc/kmsg again.
+
+Fixes: 01e4d988d996 ("logread: do not read the log without a connection to the remote server")
+Assisted-by: Claude:claude-opus-5-6
+Assisted-by: Codex:gpt-6.3-astra
+Signed-off-by: Marco Martins <marcomartins86@gmail.com>
+---
+ log/logread.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/log/logread.c b/log/logread.c
+index 1ff4331..74883e8 100644
+--- a/log/logread.c
++++ b/log/logread.c
+@@ -335,8 +335,6 @@ static void logread_fd_state_cb(struct ustream *s)
+ {
+ 	if (log_follow)
+ 		logd_conn_tries = LOGD_CONNECT_RETRY;
+-	/* a new logd numbers its messages from the start */
+-	log_sent = false;
+ 	uloop_end();
+ }
+ 
+@@ -477,7 +475,7 @@ static void logread_setup_output(void)
+ int main(int argc, char **argv)
+ {
+ 	struct ubus_context *ctx;
+-	uint32_t id;
++	uint32_t id, logd_id = 0;
+ 	const char *ubus_socket = NULL;
+ 	int ch, ret, lines = 0;
+ 	static struct blob_buf b;
+@@ -573,6 +571,14 @@ int main(int argc, char **argv)
+ 			continue;
+ 		}
+ 		logd_conn_tries = 0;
++
++		/* a new logd counts from the start and has only new messages */
++		if (logd_id && id != logd_id) {
++			log_sent = false;
++			log_replay = true;
++		}
++		logd_id = id;
++
+ 		logread_setup_output();
+ 
+ 		/*

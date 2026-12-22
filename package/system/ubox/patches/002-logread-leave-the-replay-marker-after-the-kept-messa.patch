@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marco Martins <marcomartins86@gmail.com>
+Date: Sun, 27 Dec 2026 17:22:26 +0000
+Subject: [PATCH] logread: leave the replay marker after the kept messages
+
+logread leaves the marker that stops a later instance from asking for
+the kept log again as soon as logd sends the stream, before it has read
+any of it. When it is stopped before it is through, the rest is lost, as
+the next instance only asks for new messages.
+
+Let logd tell in its reply how many messages from its buffer the stream
+starts with, and leave the marker after the last of them. After an
+instance that did not get that far, the next one asks for all that logd
+has kept again, so some messages are sent twice instead of the rest
+never. With an older logd, which does not tell, nothing changes.
+
+Fixes: 01e4d988d996 ("logread: do not read the log without a connection to the remote server")
+Assisted-by: Claude:claude-opus-5-6
+Assisted-by: Codex:gpt-6.3-astra
+Signed-off-by: Marco Martins <marcomartins86@gmail.com>
+---
+ log/logd.c    |  7 ++++++
+ log/logread.c | 63 +++++++++++++++++++++++++++++++++++++--------------
+ 2 files changed, 53 insertions(+), 17 deletions(-)
+
+diff --git a/log/logd.c b/log/logd.c
+index 9ce15fe..1f27ab5 100644
+--- a/log/logd.c
++++ b/log/logd.c
+@@ -101,6 +101,7 @@ read_log(struct ubus_context *ctx, struct ubus_object *obj,
+ 	struct blob_attr *tb[__READ_MAX] = {};
+ 	struct log_head *l;
+ 	unsigned int count = 0;
++	uint32_t kept = 0;
+ 	int fds[2];
+ 	int ret;
+ 	bool stream = true;
+@@ -140,8 +141,14 @@ read_log(struct ubus_context *ctx, struct ubus_object *obj,
+ 			ret = ustream_write(&cl->s.stream, (void *) b.head, blob_len(b.head) + sizeof(struct blob_attr), false);
+ 			if (ret < 0)
+ 				break;
++			kept++;
+ 		}
+ 
++		/* tell where the new messages start */
++		blob_buf_init(&b, 0);
++		blobmsg_add_u32(&b, "lines", kept);
++		ubus_send_reply(ctx, req, b.head);
++
+ 		if (oneshot) {
+ 			cl->s.stream.notify_write = client_notify_write;
+ 			client_notify_write(&cl->s.stream, 0);
+diff --git a/log/logread.c b/log/logread.c
+index 0e29a60..1ff4331 100644
+--- a/log/logread.c
++++ b/log/logread.c
+@@ -80,6 +80,8 @@ static int facility_exclude;
+ static time_t log_since;
+ static uint32_t log_last_id;
+ static bool log_sent, log_resume, log_replay;
++static uint32_t log_kept;
++static char log_marker[PATH_MAX];
+ 
+ /* check for facility filter; return 0 if message shall be dropped */
+ static int check_facility_filter(int f)
+@@ -143,28 +145,34 @@ static void log_handle_fd(struct uloop_fd *u, unsigned int events)
+  * logd keeps what was logged since boot. The first instance after a boot
+  * asks for all of it, a later one with the same pid file only for new ones.
+  */
+-static void log_replay_once(bool have_stream)
++static void log_replay_once(void)
+ {
+-	static char marker[PATH_MAX];
+-	int fd;
+-
+ 	if (!pid_file)
+ 		return;
+ 
+-	if (!have_stream) {
+-		snprintf(marker, sizeof(marker), "%s.replayed", pid_file);
+-		if (!access(marker, F_OK))
+-			log_since = time(NULL);
+-		else
+-			log_replay = true;
+-	} else if (marker[0] && !log_since) {
+-		fd = open(marker, O_CREAT | O_WRONLY, 0600);
+-		if (fd >= 0)
+-			close(fd);
+-		marker[0] = '\0';
++	snprintf(log_marker, sizeof(log_marker), "%s.replayed", pid_file);
++	if (!access(log_marker, F_OK)) {
++		log_since = time(NULL);
++		log_marker[0] = '\0';
++	} else {
++		log_replay = true;
+ 	}
+ }
+ 
++/* leave the marker once all that logd had kept is through */
++static void log_replay_done(void)
++{
++	int fd;
++
++	if (!log_marker[0] || log_replay)
++		return;
++
++	fd = open(log_marker, O_CREAT | O_WRONLY, 0600);
++	if (fd >= 0)
++		close(fd);
++	log_marker[0] = '\0';
++}
++
+ static int log_notify(struct blob_attr *msg)
+ {
+ 	struct blob_attr *tb[__LOG_MAX];
+@@ -318,6 +326,8 @@ static void logread_fd_data_cb(struct ustream *s, int bytes)
+ 
+ 		log_notify(a);
+ 		ustream_consume(s, cur_len);
++		if (log_kept && !--log_kept)
++			log_replay_done();
+ 	}
+ }
+ 
+@@ -330,6 +340,22 @@ static void logread_fd_state_cb(struct ustream *s)
+ 	uloop_end();
+ }
+ 
++/* comes before the stream: how many messages from logd's buffer it starts with */
++static void logread_data_cb(struct ubus_request *req, int type, struct blob_attr *msg)
++{
++	static const struct blobmsg_policy policy = {
++		.name = "lines", .type = BLOBMSG_TYPE_INT32
++	};
++	struct blob_attr *tb;
++
++	if (!msg)
++		return;
++
++	blobmsg_parse(&policy, 1, &tb, blob_data(msg), blob_len(msg));
++	if (tb)
++		log_kept = blobmsg_get_u32(tb);
++}
++
+ static void logread_fd_cb(struct ubus_request *req, int fd)
+ {
+ 	memset(&log_stream, 0, sizeof(log_stream));
+@@ -342,7 +368,8 @@ static void logread_fd_cb(struct ubus_request *req, int fd)
+ 	log_stream_open = true;
+ 	/* only now, as a failed request has to ask again */
+ 	log_replay = false;
+-	log_replay_once(true);
++	if (!log_kept)
++		log_replay_done();
+ }
+ 
+ static void logread_fd_close(void)
+@@ -434,7 +461,7 @@ static void logread_setup_output(void)
+ 		log_type = LOG_NET;
+ 		sender.cb = log_handle_fd;
+ 		sender.fd = -1;
+-		log_replay_once(false);
++		log_replay_once();
+ 	} else if (log_file) {
+ 		log_type = LOG_FILE;
+ 		sender.fd = open(log_file, O_CREAT | O_WRONLY| O_APPEND, 0600);
+@@ -573,9 +600,11 @@ int main(int argc, char **argv)
+ 		log_resume = false;
+ 
+ 		got_stream = false;
++		log_kept = 0;
+ 		read_status = 0;
+ 		reply_timeout.cb = logread_reply_timeout;
+ 		ubus_invoke_async(ctx, id, "read", b.head, &req);
++		req.data_cb = logread_data_cb;
+ 		req.fd_cb = logread_fd_cb;
+ 		req.complete_cb = logread_complete_cb;
+ 		ubus_complete_request_async(ctx, &req);
